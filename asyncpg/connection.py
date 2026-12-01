@@ -1561,8 +1561,11 @@ class Connection(metaclass=ConnectionMeta):
                                'active transaction {!r}'.format(self)
                 })
 
-            self._top_xact = None
             await self.execute("ROLLBACK")
+            if self._top_xact is not None:
+                self._top_xact._state = (
+                    transaction.TransactionState.ROLLEDBACK)
+                self._top_xact = None
 
     async def reset(self, *, timeout=None):
         """Reset the connection state.

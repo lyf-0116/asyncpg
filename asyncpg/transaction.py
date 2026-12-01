@@ -107,7 +107,6 @@ class Transaction(connresource.ConnectionResource):
                 raise apg_errors.InterfaceError(
                     'cannot use Connection.transaction() in '
                     'a manually started transaction')
-            con._top_xact = self
         else:
             # Nested transaction block
             if self._isolation:
@@ -148,6 +147,11 @@ class Transaction(connresource.ConnectionResource):
             self._state = TransactionState.FAILED
             raise
         else:
+            # Claim ownership only once the BEGIN/SAVEPOINT has been
+            # acknowledged by the server, so a failed start does not
+            # leave the connection believing it is in a transaction.
+            if not self._nested:
+                con._top_xact = self
             self._state = TransactionState.STARTED
 
     def __check_state_base(self, opname):
@@ -175,9 +179,6 @@ class Transaction(connresource.ConnectionResource):
     async def __commit(self):
         self.__check_state('commit')
 
-        if self._connection._top_xact is self:
-            self._connection._top_xact = None
-
         if self._nested:
             query = 'RELEASE SAVEPOINT {};'.format(self._id)
         else:
@@ -189,13 +190,15 @@ class Transaction(connresource.ConnectionResource):
             self._state = TransactionState.FAILED
             raise
         else:
+            # Release ownership only after the COMMIT/RELEASE succeeds,
+            # otherwise a cancelled commit would leave the server inside
+            # the transaction while asyncpg no longer tracks it.
+            if self._connection._top_xact is self:
+                self._connection._top_xact = None
             self._state = TransactionState.COMMITTED
 
     async def __rollback(self):
         self.__check_state('rollback')
-
-        if self._connection._top_xact is self:
-            self._connection._top_xact = None
 
         if self._nested:
             query = 'ROLLBACK TO {};'.format(self._id)
@@ -208,6 +211,10 @@ class Transaction(connresource.ConnectionResource):
             self._state = TransactionState.FAILED
             raise
         else:
+            # As with commit, drop ownership only once the server has
+            # confirmed the rollback.
+            if self._connection._top_xact is self:
+                self._connection._top_xact = None
             self._state = TransactionState.ROLLEDBACK
 
     @connresource.guarded

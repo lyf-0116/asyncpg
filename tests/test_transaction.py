@@ -180,6 +180,79 @@ class TestTransaction(tb.ConnectedTestCase):
         self.assertIsNone(self.con._top_xact)
         self.assertFalse(self.con.is_in_transaction())
 
+    async def test_transaction_failed_start_keeps_no_ownership(self):
+        # A BEGIN that fails in flight must not leave the connection
+        # believing it owns a top-level transaction.
+        con = self.con
+        original_execute = asyncpg.Connection.execute
+        transaction_obj = con.transaction()
+
+        async def failing_execute(self, query, *args, **kwargs):
+            if query.startswith('BEGIN') and self is con:
+                asyncpg.Connection.execute = original_execute
+                task = self.loop.create_task(
+                    original_execute(self, query, *args, **kwargs))
+                # Drop the socket while the BEGIN is still outstanding.
+                self._transport.abort()
+                return await task
+            return await original_execute(self, query, *args, **kwargs)
+
+        asyncpg.Connection.execute = failing_execute
+        try:
+            with self.assertRaises(Exception):
+                await transaction_obj.start()
+        finally:
+            asyncpg.Connection.execute = original_execute
+
+        self.assertIsNone(con._top_xact)
+        self.assertIs(
+            transaction_obj._state,
+            asyncpg.transaction.TransactionState.FAILED)
+
+    async def test_transaction_commit_failure_keeps_ownership(self):
+        # When COMMIT never gets a response, ownership must survive so
+        # the open server-side transaction is not silently forgotten.
+        con = self.con
+        original_execute = asyncpg.Connection.execute
+        transaction_obj = con.transaction()
+        await transaction_obj.start()
+        self.assertIs(con._top_xact, transaction_obj)
+
+        async def failing_execute(self, query, *args, **kwargs):
+            if query == 'COMMIT;' and self is con:
+                asyncpg.Connection.execute = original_execute
+                task = self.loop.create_task(
+                    original_execute(self, query, *args, **kwargs))
+                self._transport.abort()
+                return await task
+            return await original_execute(self, query, *args, **kwargs)
+
+        asyncpg.Connection.execute = failing_execute
+        try:
+            with self.assertRaises(Exception):
+                await transaction_obj.commit()
+        finally:
+            asyncpg.Connection.execute = original_execute
+
+        self.assertIs(con._top_xact, transaction_obj)
+
+    async def test_transaction_reset_marks_rolledback(self):
+        # Returning a connection with an open transaction to the pool
+        # must reconcile the transaction object with the ROLLBACK.
+        transaction_obj = self.con.transaction()
+        await transaction_obj.start()
+
+        with self.assertLoopErrorHandlerCalled(
+                'Resetting connection with an active transaction'):
+            await self.con._reset()
+
+        self.assertIsNone(self.con._top_xact)
+        self.assertIs(
+            transaction_obj._state,
+            asyncpg.transaction.TransactionState.ROLLEDBACK)
+        self.assertFalse(self.con.is_in_transaction())
+        self.assertIn('state:rolledback', repr(transaction_obj))
+
     async def test_isolation_level(self):
         await self.con.reset()
         default_isolation = await self.con.fetchval(
