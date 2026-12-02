@@ -133,7 +133,7 @@ class PoolConnectionHolder:
                  '_max_queries', '_setup',
                  '_max_inactive_time', '_in_use',
                  '_inactive_callback', '_timeout',
-                 '_generation', '__weakref__')
+                 '_generation', '_listeners', '__weakref__')
 
     def __init__(
         self,
@@ -155,6 +155,7 @@ class PoolConnectionHolder:
         self._in_use: Optional[asyncio.Future] = None
         self._timeout: Optional[float] = None
         self._generation: Optional[int] = None
+        self._listeners = {}
 
     def is_connected(self) -> bool:
         return self._con is not None and not self._con.is_closed()
@@ -177,6 +178,10 @@ class PoolConnectionHolder:
             raise exceptions.ConnectionDoesNotExistError(
                 'connection was closed during pool initialization')
         self._con = con
+        # `init` runs before the holder is attached, so adopt any listeners
+        # it installed as persistent subscriptions of this holder.
+        for channel, callbacks in con._listeners.items():
+            self._listeners.setdefault(channel, set()).update(callbacks)
         # Notify live holders without keeping an abandoned pool alive.
         con._pool_holder = weakref.ref(self)
         self._generation = generation
@@ -199,26 +204,82 @@ class PoolConnectionHolder:
 
         self._proxy = proxy = PoolConnectionProxy(self, self._con)
 
-        if self._setup is not None:
-            try:
+        try:
+            await self._restore_listeners()
+
+            if self._setup is not None:
                 await self._setup(proxy)
-            except (Exception, asyncio.CancelledError) as ex:
-                # If a user-defined `setup` function fails, we don't
-                # know if the connection is safe for re-use, hence
-                # we close it.  A new connection will be created
-                # when `acquire` is called again.
-                try:
-                    # Use `close()` to close the connection gracefully.
-                    # An exception in `setup` isn't necessarily caused
-                    # by an IO or a protocol error.  close() will
-                    # do the necessary cleanup via _release_on_close().
-                    await self._con.close()
-                finally:
-                    raise ex
+        except (Exception, asyncio.CancelledError) as ex:
+            # If restoring listeners or a user-defined `setup` function
+            # fails, we don't know if the connection is safe for re-use,
+            # hence we close it.  A new connection will be created
+            # when `acquire` is called again.
+            try:
+                # Use `close()` to close the connection gracefully.
+                # An exception in `setup` isn't necessarily caused
+                # by an IO or a protocol error.  close() will
+                # do the necessary cleanup via _release_on_close().
+                await self._con.close()
+            finally:
+                raise ex
 
         self._in_use = self._pool._loop.create_future()
 
         return proxy
+
+    def has_listeners(self) -> bool:
+        return bool(self._listeners)
+
+    async def add_listener(self, channel, callback) -> None:
+        if self._con is None or self._con.is_closed():
+            raise exceptions.InterfaceError('connection is closed')
+
+        if channel not in self._con._listeners:
+            # LISTEN must be acknowledged before callbacks are attached.
+            await self._con._listen(channel)
+            self._con._listeners[channel].update(
+                self._listeners.get(channel, ()))
+
+        self._listeners.setdefault(channel, set()).add(callback)
+        self._con._listeners[channel].add(callback)
+
+    async def remove_listener(self, channel, callback) -> None:
+        con = self._con
+        found = False
+
+        callbacks = self._listeners.get(channel)
+        if callbacks is not None and callback in callbacks:
+            found = True
+            callbacks.remove(callback)
+            if not callbacks:
+                del self._listeners[channel]
+
+        if con is not None:
+            callbacks = con._listeners.get(channel)
+            if callbacks is not None and callback in callbacks:
+                found = True
+                callbacks.remove(callback)
+                if not callbacks:
+                    del con._listeners[channel]
+
+        if not found:
+            return
+
+        if con is not None and not con.is_closed() and \
+                channel not in self._listeners:
+            await con._unlisten(channel)
+
+    async def _restore_listeners(self) -> None:
+        con = self._con
+        if con is None or con.is_closed() or not self._listeners:
+            return
+
+        for channel, callbacks in list(self._listeners.items()):
+            if channel not in con._listeners:
+                # Only attach the callbacks once the LISTEN has been
+                # acknowledged by the server.
+                await con._listen(channel)
+            con._listeners.setdefault(channel, set()).update(callbacks)
 
     async def release(self, timeout: Optional[float]) -> None:
         if self._in_use is None:
@@ -1251,10 +1312,12 @@ def create_pool(dsn=None, *,
         Prepared statements and cursors returned by
         :meth:`Connection.prepare() <asyncpg.connection.Connection.prepare>`
         and :meth:`Connection.cursor() <asyncpg.connection.Connection.cursor>`
-        become invalid once the connection is released.  Likewise, all
-        notification and log listeners are removed, and ``asyncpg`` will
-        issue a warning if there are any listener callbacks registered on a
-        connection that is being released to the pool.
+        become invalid once the connection is released.  Log listeners are
+        removed, and ``asyncpg`` will issue a warning if there are any log
+        listener callbacks registered on a connection that is being released
+        to the pool.  Notification listeners registered through a pool
+        connection are retained by the pool holder and restored when the
+        connection is acquired again.
 
     :param str dsn:
         Connection arguments specified using as a single string in
@@ -1328,13 +1391,14 @@ def create_pool(dsn=None, *,
 
             SELECT pg_advisory_unlock_all();
             CLOSE ALL;
-            UNLISTEN *;
             RESET ALL;
 
         The exact reset query is determined by detected server capabilities,
         and a custom *reset* implementation can obtain the default query
         by calling :meth:`Connection.get_reset_query() <\
-        asyncpg.connection.Connection.get_reset_query>`.
+        asyncpg.connection.Connection.get_reset_query>`.  Notification
+        listeners are unregistered separately and are restored on the next
+        acquire.
 
     :param loop:
         An asyncio event loop instance.  If ``None``, the default

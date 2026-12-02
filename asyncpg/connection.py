@@ -11,7 +11,6 @@ import collections
 import collections.abc
 import contextlib
 import functools
-import itertools
 import inspect
 import os
 import sys
@@ -159,14 +158,22 @@ class Connection(metaclass=ConnectionMeta):
             The ``callback`` argument may be a coroutine function.
         """
         self._check_open()
-        if channel not in self._listeners:
-            await self.fetch('LISTEN {}'.format(utils._quote_ident(channel)))
-            self._listeners[channel] = set()
-        self._listeners[channel].add(_Callback.from_callable(callback))
+        cb = _Callback.from_callable(callback)
+        holder = self._pool_holder() if self._pool_holder is not None else None
+        if holder is not None:
+            await holder.add_listener(channel, cb)
+        else:
+            await self._listen(channel)
+            self._listeners[channel].add(cb)
 
     async def remove_listener(self, channel, callback):
         """Remove a listening callback on the specified channel."""
         if self.is_closed():
+            return
+        holder = self._pool_holder() if self._pool_holder is not None else None
+        if holder is not None:
+            await holder.remove_listener(
+                channel, _Callback.from_callable(callback))
             return
         if channel not in self._listeners:
             return
@@ -176,7 +183,15 @@ class Connection(metaclass=ConnectionMeta):
         self._listeners[channel].remove(cb)
         if not self._listeners[channel]:
             del self._listeners[channel]
-            await self.fetch('UNLISTEN {}'.format(utils._quote_ident(channel)))
+            await self._unlisten(channel)
+
+    async def _listen(self, channel):
+        if channel not in self._listeners:
+            await self.fetch('LISTEN {}'.format(utils._quote_ident(channel)))
+            self._listeners[channel] = set()
+
+    async def _unlisten(self, channel):
+        await self.fetch('UNLISTEN {}'.format(utils._quote_ident(channel)))
 
     def add_log_listener(self, callback):
         """Add a listener for Postgres log messages.
@@ -1549,6 +1564,14 @@ class Connection(metaclass=ConnectionMeta):
 
     async def _reset(self):
         self._check_open()
+        holder = self._pool_holder() if self._pool_holder is not None else None
+        had_listeners = bool(self._listeners)
+        if holder is not None:
+            had_listeners = had_listeners or holder.has_listeners()
+
+        # Clear only the listeners attached to this connection incarnation.
+        # Persistent notification subscriptions are owned by the pool holder
+        # and are replayed when the connection is acquired again.
         self._listeners.clear()
         self._log_listeners.clear()
 
@@ -1563,6 +1586,13 @@ class Connection(metaclass=ConnectionMeta):
 
             self._top_xact = None
             await self.execute("ROLLBACK")
+
+        if (had_listeners and self._server_caps.notifications and
+                self._server_caps.plpgsql):
+            # UNLISTEN is issued from here rather than from
+            # get_reset_query() so that custom pool reset callbacks cannot
+            # skip it and leave the server listening without callbacks.
+            await self.execute('UNLISTEN *;')
 
     async def reset(self, *, timeout=None):
         """Reset the connection state.
@@ -1579,9 +1609,10 @@ class Connection(metaclass=ConnectionMeta):
         :meth:`Connection.get_reset_query`.  If one overloads the method
         by subclassing ``Connection``, then this method will do whatever
         the overloaded method returns, except open transactions are always
-        terminated and any callbacks registered by
-        :meth:`Connection.add_listener` or :meth:`Connection.add_log_listener`
-        are removed.
+        terminated, :meth:`Connection.add_listener` registrations are removed,
+        and callbacks registered by :meth:`Connection.add_log_listener` are
+        removed.  For a pooled connection, notification listeners are owned
+        by the pool holder and are restored on the next acquire.
 
         :param float timeout:
             A timeout for resetting the connection.  If not specified, defaults
@@ -1765,7 +1796,8 @@ class Connection(metaclass=ConnectionMeta):
 
         The query returned by this method is used by :meth:`Connection.reset`,
         which is, in turn, used by :class:`~asyncpg.pool.Pool` before making
-        the connection available to another acquirer.
+        the connection available to another acquirer.  Notification listeners
+        are unregistered separately by :meth:`Connection.reset`.
 
         .. versionadded:: 0.30.0
         """
@@ -1779,8 +1811,6 @@ class Connection(metaclass=ConnectionMeta):
             _reset_query.append('SELECT pg_advisory_unlock_all();')
         if caps.sql_close_all:
             _reset_query.append('CLOSE ALL;')
-        if caps.notifications and caps.plpgsql:
-            _reset_query.append('UNLISTEN *;')
         if caps.sql_reset:
             _reset_query.append('RESET ALL;')
 
@@ -1813,10 +1843,8 @@ class Connection(metaclass=ConnectionMeta):
         # Invalidate external references to the connection.
         self._pool_release_ctr += 1
         # Called when the connection is about to be released to the pool.
-        # Let's check that the user has not left any listeners on it.
-        self._check_listeners(
-            list(itertools.chain.from_iterable(self._listeners.values())),
-            'notification')
+        # Notification listeners are owned by the pool holder and survive
+        # the release, so only log listeners are considered dangling here.
         self._check_listeners(
             self._log_listeners, 'log')
 

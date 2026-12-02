@@ -105,17 +105,75 @@ class TestListeners(tb.ClusterTestCase):
 
                 await con1.remove_listener('12+"34', listener1)
 
-    async def test_dangling_listener_warns(self):
-        async with self.create_pool(database='postgres') as pool:
-            with self.assertWarnsRegex(
-                    exceptions.InterfaceWarning,
-                    '.*Connection.*is being released to the pool but '
-                    'has 1 active notification listener'):
-                async with pool.acquire() as con:
-                    def listener1(*args):
-                        pass
+    async def test_listener_survives_release(self):
+        async with self.create_pool(database='postgres', init_size=1,
+                                    min_size=1, max_size=1) as pool:
+            q = asyncio.Queue()
 
-                    await con.add_listener('ipc', listener1)
+            def listener1(*args):
+                q.put_nowait(args)
+
+            async with pool.acquire() as con:
+                await con.add_listener('ipc', listener1)
+
+            async with pool.acquire() as con:
+                await con.execute("NOTIFY ipc, 'hello'")
+                self.assertEqual(
+                    await asyncio.wait_for(q.get(), 1),
+                    (con, con.get_server_pid(), 'ipc', 'hello'))
+
+                await con.remove_listener('ipc', listener1)
+
+            async with pool.acquire() as con:
+                await con.execute("NOTIFY ipc, 'after'")
+                with self.assertRaises(asyncio.TimeoutError):
+                    await asyncio.wait_for(q.get(), 0.05)
+
+    async def test_listener_survives_custom_reset(self):
+        resets = 0
+
+        async def custom_reset(con):
+            nonlocal resets
+            resets += 1
+            await con.execute('RESET ALL')
+
+        async with self.create_pool(database='postgres', init_size=1,
+                                    min_size=1, max_size=1,
+                                    reset=custom_reset) as pool:
+            q = asyncio.Queue()
+
+            def listener1(*args):
+                q.put_nowait(args)
+
+            async with pool.acquire() as con:
+                await con.add_listener('ipc', listener1)
+
+            self.assertEqual(resets, 1)
+
+            async with pool.acquire() as con:
+                await con.execute("NOTIFY ipc, 'hello'")
+                self.assertEqual(
+                    await asyncio.wait_for(q.get(), 1),
+                    (con, con.get_server_pid(), 'ipc', 'hello'))
+
+    async def test_listener_survives_reconnect(self):
+        async with self.create_pool(database='postgres', init_size=1,
+                                    min_size=1, max_size=1) as pool:
+            q = asyncio.Queue()
+
+            def listener1(*args):
+                q.put_nowait(args)
+
+            async with pool.acquire() as con:
+                await con.add_listener('ipc', listener1)
+
+            await pool.expire_connections()
+
+            async with pool.acquire() as con:
+                await con.execute("NOTIFY ipc, 'hello'")
+                self.assertEqual(
+                    await asyncio.wait_for(q.get(), 1),
+                    (con, con.get_server_pid(), 'ipc', 'hello'))
 
 
 class TestLogListeners(tb.ConnectedTestCase):
